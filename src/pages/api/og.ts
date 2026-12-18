@@ -1,6 +1,6 @@
 import type { APIRoute } from 'astro';
 import { createElement } from 'react';
-import { ImageResponse, GoogleFont, cache } from '@cf-wasm/og/workerd';
+import { ImageResponse, GoogleFont, cacheApiStore } from '@cf-wasm/og/workerd';
 import { siteConfig } from '../../consts';
 
 /**
@@ -23,6 +23,10 @@ const STATIC_FALLBACK = siteConfig.ogImage;
 
 // Generated cards are deterministic for a given URL, so they can be cached hard.
 const CACHE_CONTROL = 'public, max-age=86400';
+// Name of the Cache API storage the library uses for downloaded fonts/emojis.
+const ASSET_CACHE_NAME = 'heridotlife-og-assets';
+// Name of the Cache API storage holding rendered PNG cards (response cache).
+const RESPONSE_CACHE_NAME = 'heridotlife-og-cards';
 
 // 302 to the pre-rendered static social card (guaranteed valid JPEG).
 function staticFallback(): Response {
@@ -45,14 +49,11 @@ const colorSchemes = {
 export const GET: APIRoute = async (context) => {
   const { url, locals } = context;
 
-  // Required on Cloudflare Workers: lets the library cache the compiled WASM
-  // and fetched fonts across requests via the Cache API + waitUntil.
-  // Astro v6 exposes the execution context as `locals.cfContext`
-  // (`locals.runtime.ctx` was removed and now throws on access).
-  const ctx = locals?.cfContext;
-  if (ctx) {
-    cache.setExecutionContext(ctx);
-  }
+  // Astro v6 exposes the Workers execution context as `locals.cfContext`
+  // (`locals.runtime.ctx` was removed and now throws on access). Passed to
+  // the renderer so font/emoji fetches are written to the Cache API after the
+  // response is returned (via waitUntil).
+  const executionCtx = locals?.cfContext;
 
   const searchParams = new URL(url).searchParams;
 
@@ -170,22 +171,35 @@ export const GET: APIRoute = async (context) => {
   try {
     // Serve from the Cloudflare Cache API when possible: identical card URLs
     // are rendered once, then returned from the edge without re-running
-    // Satori/resvg. Requires `cfContext` (set above) for `waitUntil`; if it is
-    // missing the library transparently falls back to rendering every time.
-    // `overwriteCacheControl: false` preserves our own Cache-Control header.
-    return await cache.serve(
-      url.toString(),
-      () => {
-        console.log('[og] cache miss, rendering card:', type);
-        return ImageResponse.async(root, {
-          width: 1200,
-          height: 630,
-          fonts: [new GoogleFont('Inter')],
-          headers: { 'Cache-Control': CACHE_CONTROL },
-        });
-      },
-      { overwriteCacheControl: false }
-    );
+    // Satori/resvg. The library's own asset cache (fonts/emoji) only covers
+    // downloaded assets, not the rendered PNG, so the response cache is
+    // handled here with `caches.default`.
+    const cacheKey = new Request(url.toString(), { method: 'GET' });
+    // `caches` is undefined outside the Workers runtime (local dev / tests).
+    const edgeCache =
+      typeof caches === 'undefined' ? undefined : await caches.open(RESPONSE_CACHE_NAME);
+    if (edgeCache) {
+      const hit = await edgeCache.match(cacheKey);
+      if (hit) {
+        console.log('[og] edge cache hit:', type);
+        return hit;
+      }
+    }
+    console.log('[og] cache miss, rendering card:', type);
+    const response = await ImageResponse.async(root, {
+      width: 1200,
+      height: 630,
+      fonts: [new GoogleFont('Inter')],
+      cache: cacheApiStore({ name: ASSET_CACHE_NAME }),
+      executionCtx,
+      headers: { 'Cache-Control': CACHE_CONTROL },
+    });
+    // Write to the edge cache in the background so it does not block the
+    // response. waitUntil is required; without it the write is skipped.
+    if (edgeCache && executionCtx) {
+      executionCtx.waitUntil(edgeCache.put(cacheKey, response.clone()));
+    }
+    return response;
   } catch (error) {
     console.error('OG image generation failed, serving static fallback:', error);
     return staticFallback();
