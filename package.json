@@ -71,7 +71,7 @@
     "@astrojs/check": "^0.9.12",
     "@astrojs/cloudflare": "^14.4.2",
     "@astrojs/react": "^7.1.10",
-    "@cf-wasm/og": "^0.7.0",
+    "@cf-wasm/og": "^0.8.1",
     "@tailwindcss/vite": "^4.3.5",
     "astro": "^7.5.1",
     "clsx": "^2.1.1",
